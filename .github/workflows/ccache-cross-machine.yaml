@@ -30,8 +30,8 @@
 # files, where 4.3 missed all of them:
 # https://github.com/kdeldycke/nuitka-test/actions/runs/39437356431
 #
-# 4.3.4 is the newest release and does not carry the fix. The `4.4rc5` cell is
-# the pre-release commit of `develop`, which does.
+# 4.3.4 does not carry the fix, and is the control. 4.4 is the first stable
+# release that does.
 #
 # On Windows, Nuitka compiles with MSVC, and refuses its MinGW64 option on
 # Python 3.13. MSVC builds cache through Nuitka's inline copy of clcache, not
@@ -42,8 +42,7 @@
 
 # Hold every install to the cooldown: nothing uploaded in the last week
 # resolves. Each command installing Nuitka exempts that one package, for a
-# release younger than the window, and leaves its dependencies gated. A git
-# source carries no upload date, so the cooldown does not apply to it.
+# release younger than the window, and leaves its dependencies gated.
 env:
   UV_EXCLUDE_NEWER: "1 week"
 
@@ -76,8 +75,8 @@ jobs:
           - label: "4.3.4"
             requirement: "nuitka==4.3.4"
             base_dir: true
-          - label: "4.4rc5"
-            requirement: "nuitka @ git+https://github.com/Nuitka/Nuitka@f074b08d4fbccf5d36244b23356fe7365c5f4941"
+          - label: "4.4"
+            requirement: "nuitka==4.4"
             base_dir: false
     runs-on: ${{ matrix.os }}
     defaults:
@@ -286,8 +285,8 @@ jobs:
         nuitka:
           - label: "4.3.4"
             requirement: "nuitka==4.3.4"
-          - label: "4.4rc5"
-            requirement: "nuitka @ git+https://github.com/Nuitka/Nuitka@f074b08d4fbccf5d36244b23356fe7365c5f4941"
+          - label: "4.4"
+            requirement: "nuitka==4.4"
         compiler_check:
           - content
           - mtime
