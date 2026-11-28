@@ -7,14 +7,14 @@
 
 # Reproduce https://github.com/Nuitka/Nuitka/issues/3997
 #
-# This one has no failing build to capture: every compilation succeeds, and
-# that is the finding. What the job shows instead is that no verification step
-# exists anywhere between fetching an executable and running it as part of the
-# build. It reads the installed release rather than a copy of the source, so
-# the result tracks whatever version the pin names.
+# No build fails here: every compilation succeeds, and that is the finding.
+# What the job shows instead is that no verification step exists anywhere
+# between fetching an executable and running it as part of the build. It reads
+# the installed release rather than a copy of the source, so the result tracks
+# whatever version the pin names.
 #
-# The job stays red while the control is missing, like the other reproducers
-# here. It turns green on its own the day a digest is checked.
+# The job stays red while the control is missing. It turns green on its own the
+# day a digest is checked.
 #
 # macOS is the platform under test because that is where a stock runner has no
 # ccache on PATH, so a plain build fetches one. The same helper serves the
