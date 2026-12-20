@@ -178,8 +178,16 @@ jobs:
           names = [path.name for path in (Path(os.environ["NUITKA_CACHE_DIR"]) / "adapted_headers").iterdir()]
           INPUT_TEXT = re.compile(r"^(.+?\.o)(\..+)?\.ccache-input-text$")
 
+          SECTION = re.compile(r"^=== (.+) ===$", re.MULTILINE)
+          sections_seen = set()
+
           def preprocessor_inputs(debug_dir):
-              """Map each object to what ccache hashed in preprocessor mode."""
+              """Map each object to what ccache hashed in preprocessor mode.
+
+              The input text holds one section per hashed part. Preprocessor mode
+              hashes every section but the direct-mode one, so only that one is
+              dropped.
+              """
               inputs = {}
               for path in sorted(debug_dir.rglob("*.ccache-input-text")):
                   match = INPUT_TEXT.match(path.name)
@@ -187,9 +195,16 @@ jobs:
                       continue
                   key = path.parent.relative_to(debug_dir) / match.group(1)
                   text = path.read_text(encoding="UTF-8", errors="replace")
-                  _, marker, preprocessed = text.partition("=== PREPROCESSOR MODE ===")
-                  inputs[key.name if key.parent.name == "hello.build" else f"{key.parent.name}/{key.name}"] = (
-                      preprocessed if marker else None
+                  parts = SECTION.split(text)
+                  # `split` keeps the captured titles: text before the first title,
+                  # then title, body, title, body.
+                  sections = dict(zip(parts[1::2], parts[2::2]))
+                  sections_seen.update(sections)
+                  name = key.name if key.parent.name == "hello.build" else f"{key.parent.name}/{key.name}"
+                  inputs[name] = (
+                      "".join(f"=== {title} ===\n{body}" for title, body in sections.items() if title != "DIRECT MODE")
+                      if "PREPROCESSOR MODE" in sections
+                      else None
                   )
               return inputs
 
@@ -202,6 +217,7 @@ jobs:
           first_inputs = preprocessor_inputs(WORKSPACE / "debug" / "build1")
           third_inputs = preprocessor_inputs(WORKSPACE / "debug" / "build3")
           print("\nWhat ccache hashed in preprocessor mode, build #1 (4.4.3) against build #3 (4.4.4):")
+          print(f"  sections of the input texts: {', '.join(sorted(sections_seen))}; compared: all but DIRECT MODE")
           for key in sorted(set(first_inputs) | set(third_inputs)):
               before, after = first_inputs.get(key), third_inputs.get(key)
               if before is None or after is None:
