@@ -1,0 +1,208 @@
+"on":
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+# Reproduce: every C file misses ccache after a Nuitka release change on Linux.
+#
+# On Linux with Python 3.13 and later, Nuitka rewrites the internal headers of
+# Python into `$NUITKA_CACHE_DIR/adapted_headers/{hash}`, where the hash covers
+# the Nuitka version. The build links that directory into `stable_includes`
+# under its own name, so the `-I` flag of every compilation, and the line
+# markers of every preprocessed file, carry the hash.
+#
+# Four builds of hello world run in one job, on one ccache directory:
+#
+#   1. Nuitka 4.4.3, cold: it fills the cache.
+#   2. Nuitka 4.4.3 again. This is the control: it proves ccache works here.
+#   3. Nuitka 4.4.4. This is the case.
+#   4. Nuitka 4.4.4 again. The second control: 4.4.4 caches like 4.4.3.
+#
+# CCACHE_DEBUG keeps what ccache hashed for each object, so the job can show
+# what differs between builds 2 and 3.
+
+# Hold every install to the cooldown: nothing uploaded in the last week
+# resolves. Nuitka 4.4.4 is younger than that, so each command installing
+# Nuitka exempts that one package and leaves its dependencies gated.
+env:
+  UV_EXCLUDE_NEWER: "1 week"
+
+jobs:
+
+  adapted-headers:
+    name: release change misses every file
+    runs-on: ubuntu-26.04
+    defaults:
+      run:
+        shell: bash
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/ccache
+      NUITKA_CACHE_DIR: ${{ github.workspace }}/nuitka-cache
+    steps:
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          enable-cache: false
+          version: "0.13.12"
+      # Nuitka expects the OS package of ccache on Linux, and the runner image
+      # ships without one, which leaves the job with nothing to measure.
+      - name: Install ccache
+        run: |
+          sudo apt-get --quiet update
+          sudo apt-get --quiet --yes --no-install-recommends install ccache
+          ccache --version | head -n 1
+      - name: Create the program
+        run: |
+          printf 'print("hello world")\n' > hello.py
+      - name: Report the Nuitka versions
+        run: |
+          for release in 4.4.3 4.4.4; do
+            uv --no-progress run --no-project --managed-python --python 3.14 \
+              --exclude-newer-package nuitka=P0D --with "nuitka==${release}" -- \
+              python -m nuitka --version
+          done
+      - name: Build four times and compare the cache hits
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import shlex
+          import shutil
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          def fail(message):
+              """Report a verdict on stdout, so it lands after the evidence it refers to."""
+              print(message)
+              sys.stdout.flush()
+              sys.exit(1)
+
+          RESULT = re.compile(r"result '(cache hit|cache miss)': (\d+)")
+          WORKSPACE = Path.cwd()
+
+          def nuitka(release):
+              return [
+                  "uv", "--no-progress", "run", "--no-project", "--managed-python", "--python", "3.14",
+                  "--exclude-newer-package", "nuitka=P0D", "--with", f"nuitka=={release}", "--",
+                  "python", "-m", "nuitka", "--show-scons", "hello.py",
+              ]
+
+          def include_flags(output):
+              """Return the -I flags of the C compile commands that `--show-scons` printed."""
+              flags = set()
+              for line in output.splitlines():
+                  if " -c " not in line or ".c" not in line:
+                      continue
+                  try:
+                      words = shlex.split(line)
+                  except ValueError:
+                      continue
+                  for index, word in enumerate(words):
+                      if word == "-I" and index + 1 < len(words):
+                          flags.add(words[index + 1])
+                      elif word.startswith("-I"):
+                          flags.add(word[2:])
+              return flags
+
+          def build(number, release):
+              shutil.rmtree("hello.build", ignore_errors=True)
+              debug_dir = WORKSPACE / "debug" / f"build{number}"
+              env = dict(os.environ, CCACHE_DEBUG="1", CCACHE_DEBUGDIR=str(debug_dir))
+              print(f"::group::build #{number}: Nuitka {release}")
+              sys.stdout.flush()
+              # Nuitka reports the ccache tally on stderr: read both streams as one.
+              proc = subprocess.run(
+                  nuitka(release), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                  encoding="UTF-8", env=env,
+              )
+              print(proc.stdout)
+              print("::endgroup::")
+              if proc.returncode != 0:
+                  fail(f"build #{number} failed")
+
+              counts = {kind: int(value) for kind, value in RESULT.findall(proc.stdout)}
+              hits = counts.get("cache hit", 0)
+              misses = counts.get("cache miss", 0)
+              links = sorted(os.listdir("hello.build/stable_includes"))
+              print(f"build #{number} (Nuitka {release}): {hits} hit(s), {misses} miss(es)")
+              print(f"  stable_includes links: {', '.join(links)}")
+              sys.stdout.flush()
+
+              # Keep the generated C sources, to compare them across builds.
+              sources = WORKSPACE / "sources" / f"build{number}"
+              for path in Path("hello.build").rglob("*.c"):
+                  if "stable_includes" in path.parts:
+                      continue
+                  target = sources / path.relative_to("hello.build")
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copyfile(path, target)
+              return {
+                  "hits": hits, "misses": misses, "flags": include_flags(proc.stdout),
+                  "sources": sources, "debug": debug_dir,
+              }
+
+          build(1, "4.4.3")
+          second = build(2, "4.4.3")
+          third = build(3, "4.4.4")
+          fourth = build(4, "4.4.4")
+
+          print("\nadapted_headers directories:")
+          for path in sorted((Path(os.environ["NUITKA_CACHE_DIR"]) / "adapted_headers").iterdir()):
+              print(f"  {path.name}")
+
+          print("\n-I flags of build #2 against build #3:")
+          for flag in sorted(second["flags"] - third["flags"]):
+              print(f"  -{flag}")
+          for flag in sorted(third["flags"] - second["flags"]):
+              print(f"  +{flag}")
+          if second["flags"] == third["flags"]:
+              print("  (identical)")
+
+          print("\nGenerated C sources of build #2 against build #3:")
+          for path in sorted(second["sources"].rglob("*.c")):
+              relative = path.relative_to(second["sources"])
+              other = third["sources"] / relative
+              if not other.exists():
+                  verdict = "missing in build #3"
+              elif other.read_bytes() == path.read_bytes():
+                  verdict = "identical"
+              else:
+                  verdict = "differs"
+              print(f"  {relative}: {verdict}")
+
+          # ccache writes one input text per compilation: the data it hashed.
+          print("\nWhat ccache hashed for module.__main__.o, build #2 against build #3:")
+          inputs = []
+          for build_result in (second, third):
+              found = sorted(build_result["debug"].rglob("module.__main__.o*.ccache-input-text"))
+              inputs.append(found[-1] if found else None)
+          if None in inputs:
+              print("  no ccache input text found")
+          else:
+              delta = subprocess.run(
+                  ["diff", str(inputs[0]), str(inputs[1])], stdout=subprocess.PIPE, text=True,
+                  encoding="UTF-8", errors="replace",
+              ).stdout.splitlines()
+              changed = [line for line in delta if line.startswith(("<", ">"))]
+              names = [path.name for path in (Path(os.environ["NUITKA_CACHE_DIR"]) / "adapted_headers").iterdir()]
+              naming = [line for line in changed if any(name in line for name in names)]
+              print(f"  {len(changed)} changed line(s), {len(naming)} of them name an adapted_headers directory")
+              for line in [line for line in changed if line not in naming][:20]:
+                  print(f"  other: {line[:200]}")
+              for line in naming[:6]:
+                  print(f"  {line[:200]}")
+          print()
+          sys.stdout.flush()
+
+          if second["hits"] == 0:
+              fail("The control build missed too: ccache is not working here, so the test is void.")
+          if fourth["hits"] == 0:
+              fail("The second control build missed too: 4.4.4 does not cache here, so the test is void.")
+          if third["hits"] == 0:
+              fail(
+                  f"Every one of the {third['misses']} file(s) missed after the move from Nuitka 4.4.3 to 4.4.4. "
+                  f"The control build of 4.4.3 scored {second['hits']} hit(s)."
+              )
+          print("The build on the new release still hit the cache.")
+          PY
