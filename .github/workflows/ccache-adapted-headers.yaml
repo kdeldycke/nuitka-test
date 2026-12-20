@@ -4,7 +4,9 @@
       - main
   workflow_dispatch:
 
-# Reproduce: every C file misses ccache after a Nuitka release change on Linux.
+# Reproduce https://github.com/Nuitka/Nuitka/issues/4235
+#
+# Every C file misses ccache after a Nuitka release change on Linux.
 #
 # On Linux with Python 3.13 and later, Nuitka rewrites the internal headers of
 # Python into `$NUITKA_CACHE_DIR/adapted_headers/{hash}`, where the hash covers
