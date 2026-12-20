@@ -20,7 +20,8 @@
 #   4. Nuitka 4.4.4 again. The second control: 4.4.4 caches like 4.4.3.
 #
 # CCACHE_DEBUG keeps what ccache hashed for each object, so the job can show
-# what differs between builds 2 and 3.
+# what differs between the two releases. Builds 1 and 3 both miss, so both ran
+# the preprocessor: the job compares those two.
 
 # Hold every install to the cooldown: nothing uploaded in the last week
 # resolves. Nuitka 4.4.4 is younger than that, so each command installing
@@ -171,27 +172,60 @@ jobs:
                   verdict = "differs"
               print(f"  {relative}: {verdict}")
 
-          # ccache writes one input text per compilation: the data it hashed.
-          print("\nWhat ccache hashed for module.__main__.o, build #2 against build #3:")
-          inputs = []
-          for build_result in (second, third):
-              found = sorted(build_result["debug"].rglob("module.__main__.o*.ccache-input-text"))
-              inputs.append(found[-1] if found else None)
-          if None in inputs:
-              print("  no ccache input text found")
-          else:
-              delta = subprocess.run(
-                  ["diff", str(inputs[0]), str(inputs[1])], stdout=subprocess.PIPE, text=True,
-                  encoding="UTF-8", errors="replace",
-              ).stdout.splitlines()
-              changed = [line for line in delta if line.startswith(("<", ">"))]
-              names = [path.name for path in (Path(os.environ["NUITKA_CACHE_DIR"]) / "adapted_headers").iterdir()]
-              naming = [line for line in changed if any(name in line for name in names)]
-              print(f"  {len(changed)} changed line(s), {len(naming)} of them name an adapted_headers directory")
-              for line in [line for line in changed if line not in naming][:20]:
-                  print(f"  other: {line[:200]}")
-              for line in naming[:6]:
-                  print(f"  {line[:200]}")
+          # ccache writes one input text per compilation: the data it hashed. A
+          # direct-mode hit never runs the preprocessor, so the comparison takes
+          # build #1, which missed every file like build #3 did.
+          names = [path.name for path in (Path(os.environ["NUITKA_CACHE_DIR"]) / "adapted_headers").iterdir()]
+          INPUT_TEXT = re.compile(r"^(.+?\.o)(\..+)?\.ccache-input-text$")
+
+          def preprocessor_inputs(debug_dir):
+              """Map each object to what ccache hashed in preprocessor mode."""
+              inputs = {}
+              for path in sorted(debug_dir.rglob("*.ccache-input-text")):
+                  match = INPUT_TEXT.match(path.name)
+                  if not match:
+                      continue
+                  key = path.parent.relative_to(debug_dir) / match.group(1)
+                  text = path.read_text(encoding="UTF-8", errors="replace")
+                  _, marker, preprocessed = text.partition("=== PREPROCESSOR MODE ===")
+                  inputs[key.name if key.parent.name == "hello.build" else f"{key.parent.name}/{key.name}"] = (
+                      preprocessed if marker else None
+                  )
+              return inputs
+
+          def unhashed(text):
+              """Replace each adapted_headers directory name with one placeholder."""
+              for name in names:
+                  text = text.replace(name, "{hash}")
+              return text
+
+          first_inputs = preprocessor_inputs(WORKSPACE / "debug" / "build1")
+          third_inputs = preprocessor_inputs(WORKSPACE / "debug" / "build3")
+          print("\nWhat ccache hashed in preprocessor mode, build #1 (4.4.3) against build #3 (4.4.4):")
+          for key in sorted(set(first_inputs) | set(third_inputs)):
+              before, after = first_inputs.get(key), third_inputs.get(key)
+              if before is None or after is None:
+                  verdict = "no preprocessor input to compare"
+              elif before == after:
+                  verdict = "identical"
+              elif unhashed(before) == unhashed(after):
+                  verdict = "identical once the adapted_headers name is replaced"
+              else:
+                  scratch = WORKSPACE / "compare"
+                  scratch.mkdir(exist_ok=True)
+                  (scratch / "before.txt").write_text(unhashed(before), encoding="UTF-8")
+                  (scratch / "after.txt").write_text(unhashed(after), encoding="UTF-8")
+                  delta = [
+                      line for line in subprocess.run(
+                          ["diff", str(scratch / "before.txt"), str(scratch / "after.txt")],
+                          stdout=subprocess.PIPE, text=True, encoding="UTF-8", errors="replace",
+                      ).stdout.splitlines()
+                      if line.startswith(("<", ">"))
+                  ]
+                  verdict = f"differs beyond the adapted_headers name, {len(delta)} changed line(s):"
+                  for line in delta[:4]:
+                      verdict += f"\n      {line[:160]}"
+              print(f"  {key}: {verdict}")
           print()
           sys.stdout.flush()
 
