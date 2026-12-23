@@ -41,7 +41,7 @@ jobs:
           - "4.4.3"
           # The latest release.
           - "4.4.4"
-    runs-on: macos-26
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     defaults:
       run:
@@ -103,8 +103,7 @@ jobs:
           def build(*options):
               """Build the entry point with `options`, and return the exit code and output.
 
-              Stdin is empty: on a macOS runner with Rosetta, Nuitka asks to download
-              ccache, and an empty stdin answers no.
+              Stdin is empty, so a question from Nuitka gets no input and cannot stall the job.
               """
               command = [
                   PYTHON, "-m", "nuitka", "--mode=standalone", *options,
