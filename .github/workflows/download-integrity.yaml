@@ -45,7 +45,7 @@ jobs:
           uv --no-progress venv --python 3.14
       - name: Install Nuitka
         run: |
-          uv --no-progress pip install --exclude-newer-package nuitka=P0D "nuitka==4.4"
+          uv --no-progress pip install --exclude-newer-package nuitka=P0D "nuitka==4.4.4"
       - name: nuitka --version
         run: |
           uv --no-progress run -- python -m nuitka --version
