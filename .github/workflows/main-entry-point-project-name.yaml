@@ -5,8 +5,9 @@
       - main
   workflow_dispatch:
 
-# Reproduce the warning that Nuitka 4.4 prints about `--project-name` in a build
-# that requires the option. Not reported upstream yet.
+# Reproduce https://github.com/Nuitka/Nuitka/issues/4242
+#
+# Nuitka 4.4 warns about `--project-name` in a build that requires the option.
 #
 # Without `--project`, Nuitka 4.4 warns that `--project-name` has no effect. But
 # a `--main-entry-point` build without `--project-name` stops with a fatal
