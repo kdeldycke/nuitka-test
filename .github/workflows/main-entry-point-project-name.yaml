@@ -1,0 +1,178 @@
+---
+"on":
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+# Reproduce the warning that Nuitka 4.4 prints about `--project-name` in a build
+# that requires the option. Not reported upstream yet.
+#
+# Without `--project`, Nuitka 4.4 warns that `--project-name` has no effect. But
+# a `--main-entry-point` build without `--project-name` stops with a fatal
+# error, and the build names the folder of the module it generates after the
+# value. The project name below differs from the package name, so the folder
+# shows which of the two it takes.
+#
+# Each cell builds one entry point twice: with `--project-name`, then without
+# it. The job stays red while the first build prints the warning. A cell is
+# void when the first build gives no working binary, or when the second build
+# does not stop with the fatal error: the option is then not required.
+#
+# Nuitka 4.3.5 is the last release before the warning, and its cell passes.
+
+# Hold every install to the cooldown: nothing uploaded in the last week
+# resolves. The command installing Nuitka exempts that one package, for a
+# release younger than the window, and leaves its dependencies gated.
+env:
+  UV_EXCLUDE_NEWER: "1 week"
+
+jobs:
+
+  project-name-warning:
+    name: no warning on a required option / Nuitka ${{ matrix.nuitka }}
+    strategy:
+      fail-fast: false
+      matrix:
+        nuitka:
+          # The last release before the warning.
+          - "4.3.5"
+          # The release of the report.
+          - "4.4.3"
+          # The latest release.
+          - "4.4.4"
+    runs-on: macos-26
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      NUITKA_VERSION: ${{ matrix.nuitka }}
+    steps:
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          enable-cache: false
+          version: "0.13.12"
+      - name: Setup venv
+        run: |
+          uv --no-progress venv --managed-python --python 3.13 venv
+      - name: Install Nuitka
+        run: >
+          uv --no-progress pip install --python venv/bin/python
+          --exclude-newer-package nuitka=P0D "nuitka==${NUITKA_VERSION}"
+      - name: nuitka --version
+        run: |
+          venv/bin/python -m nuitka --version
+
+      - name: Create the reproducer
+        run: |
+          mkdir fruit
+          touch fruit/__init__.py
+          cat > fruit/__main__.py <<'PY'
+          def main():
+              print("apple")
+
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+      - name: Build with and without --project-name
+        run: |
+          python3 - <<'PY'
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          WARNING = "Using project specific option '--project-name' has no effect without '--project'."
+          FATAL = "Error, '--main-entry-point' requires a project name, use '--project-name=NAME' to specify it."
+          PYTHON = "venv/bin/python"
+          PROJECT = "orchard"
+
+          def fail(message):
+              """Report a verdict on stdout, so it lands after the evidence it refers to.
+
+              `sys.exit(message)` writes to stderr, which the Actions log interleaves
+              ahead of buffered stdout, putting the conclusion before its own reasons.
+              """
+              print(message)
+              sys.stdout.flush()
+              sys.exit(1)
+
+          def build(*options):
+              """Build the entry point with `options`, and return the exit code and output.
+
+              Stdin is empty: on a macOS runner with Rosetta, Nuitka asks to download
+              ccache, and an empty stdin answers no.
+              """
+              command = [
+                  PYTHON, "-m", "nuitka", "--mode=standalone", *options,
+                  "--main-entry-point=basket=fruit.__main__:main",
+              ]
+              print(f"::group::{' '.join(command)}")
+              sys.stdout.flush()
+              proc = subprocess.run(
+                  command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                  text=True, encoding="UTF-8",
+              )
+              print(proc.stdout)
+              print(f"exit code: {proc.returncode}")
+              print("::endgroup::")
+              sys.stdout.flush()
+              return proc.returncode, proc.stdout
+
+          def find_binary():
+              """Return the executable of the standalone build, or None."""
+              for name in ("basket.bin", "basket.exe", "basket"):
+                  path = Path("basket.dist") / name
+                  if path.is_file() and os.access(path, os.X_OK):
+                      return path
+              return None
+
+          named_code, named_output = build(f"--project-name={PROJECT}")
+          binary = find_binary()
+          ran = None
+          if binary:
+              ran = subprocess.run(
+                  [str(binary)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="UTF-8",
+                  timeout=60,
+              )
+
+          anonymous_code, anonymous_output = build()
+
+          print("\nwith --project-name:")
+          print(f"  build exit code: {named_code}")
+          print(f"  warning printed: {WARNING in named_output}")
+          if ran is None:
+              print("  binary: none")
+          else:
+              print(f"  binary {binary} exits {ran.returncode}, prints {ran.stdout.strip()!r}")
+          generated = Path(f"{PROJECT}.build") / "basket.py"
+          if generated.is_file():
+              print(f"  {generated}, the module the build generated:")
+              for line in generated.read_text(encoding="UTF-8").splitlines():
+                  print(f"    {line}")
+          else:
+              print(f"  {generated}: missing")
+          print(f"  build folders: {', '.join(sorted(path.name for path in Path.cwd().glob('*.build')))}")
+          print("without --project-name:")
+          print(f"  build exit code: {anonymous_code}")
+          print(f"  fatal error printed: {FATAL in anonymous_output}")
+          print()
+          sys.stdout.flush()
+
+          if named_code != 0 or ran is None or ran.returncode != 0 or ran.stdout.strip() != "apple":
+              fail("The build with --project-name did not give a binary that prints 'apple', so the test is void.")
+          if anonymous_code == 0 or FATAL not in anonymous_output:
+              fail(
+                  "The build without --project-name did not stop with the fatal error: "
+                  "the option may be optional, so the test is void."
+              )
+          if WARNING in named_output:
+              fail(
+                  "Nuitka warns that --project-name has no effect without --project, "
+                  "but the same build without --project-name stops with a fatal error."
+              )
+          print("No warning about --project-name, which the build requires.")
+          PY
