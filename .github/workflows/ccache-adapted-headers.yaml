@@ -14,27 +14,50 @@
 # under its own name, so the `-I` flag of every compilation, and the line
 # markers of every preprocessed file, carry the hash.
 #
-# Four builds of hello world run in one job, on one ccache directory:
+# Each cell runs four builds of hello world, on one ccache directory:
 #
-#   1. Nuitka 4.4.3, cold: it fills the cache.
-#   2. Nuitka 4.4.3 again. This is the control: it proves ccache works here.
-#   3. Nuitka 4.4.4. This is the case.
-#   4. Nuitka 4.4.4 again. The second control: 4.4.4 caches like 4.4.3.
+#   1. The old version, cold: it fills the cache.
+#   2. The old version again. This is the control: it proves ccache works here.
+#   3. The new version. This is the case.
+#   4. The new version again. The second control: the new version caches too.
+#
+# The release cell moves from Nuitka 4.4.3 to 4.4.4. Each `factory` cell runs a
+# commit as the old version, and a copy of it as the new version, with the rc
+# number of its version string bumped. Apart from the directory name, the bump
+# changes only a comment of the generated C code, which the preprocessor drops.
+#
+# The fix, Nuitka/Nuitka@f6a5044f74990dece7530b46b29df245da6d76d8, links the
+# directory under a stable name. Its cell passes when the fix holds. The cell
+# of its parent commit stays red, which shows that the bump alone reproduces
+# the misses.
 #
 # CCACHE_DEBUG keeps what ccache hashed for each object, so the job can show
-# what differs between the two releases. Builds 1 and 3 both miss, so both ran
-# the preprocessor: the job compares those two.
+# what differs between the two versions. It compares builds 1 and 3: when both
+# miss, both ran the preprocessor.
 
 # Hold every install to the cooldown: nothing uploaded in the last week
-# resolves. Nuitka 4.4.4 is younger than that, so each command installing
-# Nuitka exempts that one package and leaves its dependencies gated.
+# resolves. The command installing Nuitka exempts that one package, for a
+# release younger than the window, and leaves its dependencies gated.
 env:
   UV_EXCLUDE_NEWER: "1 week"
 
 jobs:
 
   adapted-headers:
-    name: release change misses every file
+    name: release change misses every file / ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: 4.4.3 to 4.4.4
+            old: nuitka==4.4.3
+            new: nuitka==4.4.4
+          # The parent of the fix.
+          - label: factory f6b94ec4 rc bump
+            commit: f6b94ec4a40618abacaeb2b34f2d10a58702af92
+          # The fix.
+          - label: factory f6a5044f rc bump
+            commit: f6a5044f74990dece7530b46b29df245da6d76d8
     runs-on: ubuntu-26.04
     defaults:
       run:
@@ -42,6 +65,9 @@ jobs:
     env:
       CCACHE_DIR: ${{ github.workspace }}/ccache
       NUITKA_CACHE_DIR: ${{ github.workspace }}/nuitka-cache
+      # A release requirement, or the folder of a source tree.
+      NUITKA_OLD: ${{ matrix.old || 'nuitka-old' }}
+      NUITKA_NEW: ${{ matrix.new || 'nuitka-new' }}
     steps:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
@@ -54,16 +80,39 @@ jobs:
           sudo apt-get --quiet update
           sudo apt-get --quiet --yes --no-install-recommends install ccache
           ccache --version | head -n 1
+      - name: Fetch the commit, and bump the version of a copy
+        if: matrix.commit
+        env:
+          COMMIT: ${{ matrix.commit }}
+        run: |
+          git init --quiet nuitka-git
+          git -C nuitka-git fetch --quiet --depth 1 https://github.com/Nuitka/Nuitka.git "${COMMIT}"
+          for tree in "${NUITKA_OLD}" "${NUITKA_NEW}"; do
+            mkdir "${tree}"
+            git -C nuitka-git archive --format=tar FETCH_HEAD | tar --extract --directory "${tree}"
+          done
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          path = Path(os.environ["NUITKA_NEW"]) / "nuitka" / "Version.py"
+          text = path.read_text(encoding="UTF-8")
+          old = re.search(r"Nuitka V(\S+)", text).group(1)
+          # An rc bump keeps the version numbers that the generated C code holds.
+          rc = re.fullmatch(r"(.+rc)(\d+)", old)
+          if not rc:
+              print(f"Version {old} has no rc number to bump, so the test is void.")
+              sys.exit(1)
+          new = f"{rc.group(1)}{int(rc.group(2)) + 1}"
+          path.write_text(text.replace(f"Nuitka V{old}", f"Nuitka V{new}", 1), encoding="UTF-8")
+          print(f"{os.environ['NUITKA_OLD']}: Nuitka {old}")
+          print(f"{os.environ['NUITKA_NEW']}: Nuitka {new}")
+          PY
       - name: Create the program
         run: |
           printf 'print("hello world")\n' > hello.py
-      - name: Report the Nuitka versions
-        run: |
-          for release in 4.4.3 4.4.4; do
-            uv --no-progress run --no-project --managed-python --python 3.14 \
-              --exclude-newer-package nuitka=P0D --with "nuitka==${release}" -- \
-              python -m nuitka --version
-          done
       - name: Build four times and compare the cache hits
         run: |
           python3 - <<'PY'
@@ -84,12 +133,27 @@ jobs:
           RESULT = re.compile(r"result '(cache hit|cache miss)': (\d+)")
           WORKSPACE = Path.cwd()
 
-          def nuitka(release):
+          def nuitka(spec, *arguments):
+              """Return the command that runs Nuitka from a release requirement or a source tree."""
+              command = ["uv", "--no-progress", "run", "--no-project", "--managed-python", "--python", "3.14"]
+              if Path(spec).is_dir():
+                  return [*command, "--", "python", str(Path(spec) / "bin" / "nuitka"), *arguments]
               return [
-                  "uv", "--no-progress", "run", "--no-project", "--managed-python", "--python", "3.14",
-                  "--exclude-newer-package", "nuitka=P0D", "--with", f"nuitka=={release}", "--",
-                  "python", "-m", "nuitka", "--show-scons", "hello.py",
+                  *command, "--exclude-newer-package", "nuitka=P0D", "--with", spec, "--",
+                  "python", "-m", "nuitka", *arguments,
               ]
+
+          def version(spec):
+              """Print the version report of Nuitka, and return the version it names."""
+              proc = subprocess.run(
+                  nuitka(spec, "--version"), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                  encoding="UTF-8",
+              )
+              print(proc.stdout)
+              found = re.search(r"^(\d+\.\d+\S*)$", proc.stdout, re.MULTILINE)
+              if proc.returncode != 0 or not found:
+                  fail(f"Nuitka from {spec} reports no version, so the test is void.")
+              return found.group(1)
 
           def include_flags(output):
               """Return the -I flags of the C compile commands that `--show-scons` printed."""
@@ -108,16 +172,16 @@ jobs:
                           flags.add(word[2:])
               return flags
 
-          def build(number, release):
+          def build(number, spec, label):
               shutil.rmtree("hello.build", ignore_errors=True)
               debug_dir = WORKSPACE / "debug" / f"build{number}"
               env = dict(os.environ, CCACHE_DEBUG="1", CCACHE_DEBUGDIR=str(debug_dir))
-              print(f"::group::build #{number}: Nuitka {release}")
+              print(f"::group::build #{number}: Nuitka {label}")
               sys.stdout.flush()
               # Nuitka reports the ccache tally on stderr: read both streams as one.
               proc = subprocess.run(
-                  nuitka(release), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                  encoding="UTF-8", env=env,
+                  nuitka(spec, "--show-scons", "hello.py"), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                  text=True, encoding="UTF-8", env=env,
               )
               print(proc.stdout)
               print("::endgroup::")
@@ -128,7 +192,7 @@ jobs:
               hits = counts.get("cache hit", 0)
               misses = counts.get("cache miss", 0)
               links = sorted(os.listdir("hello.build/stable_includes"))
-              print(f"build #{number} (Nuitka {release}): {hits} hit(s), {misses} miss(es)")
+              print(f"build #{number} (Nuitka {label}): {hits} hit(s), {misses} miss(es)")
               print(f"  stable_includes links: {', '.join(links)}")
               sys.stdout.flush()
 
@@ -145,10 +209,15 @@ jobs:
                   "sources": sources, "debug": debug_dir,
               }
 
-          build(1, "4.4.3")
-          second = build(2, "4.4.3")
-          third = build(3, "4.4.4")
-          fourth = build(4, "4.4.4")
+          OLD = version(os.environ["NUITKA_OLD"])
+          NEW = version(os.environ["NUITKA_NEW"])
+          if OLD == NEW:
+              fail(f"Both versions are Nuitka {OLD}: nothing changes between them, so the test is void.")
+
+          build(1, os.environ["NUITKA_OLD"], OLD)
+          second = build(2, os.environ["NUITKA_OLD"], OLD)
+          third = build(3, os.environ["NUITKA_NEW"], NEW)
+          fourth = build(4, os.environ["NUITKA_NEW"], NEW)
 
           print("\nadapted_headers directories:")
           for path in sorted((Path(os.environ["NUITKA_CACHE_DIR"]) / "adapted_headers").iterdir()):
@@ -176,7 +245,7 @@ jobs:
 
           # ccache writes one input text per compilation: the data it hashed. A
           # direct-mode hit never runs the preprocessor, so the comparison takes
-          # build #1, which missed every file like build #3 did.
+          # build #1, which missed every file.
           names = [path.name for path in (Path(os.environ["NUITKA_CACHE_DIR"]) / "adapted_headers").iterdir()]
           INPUT_TEXT = re.compile(r"^(.+?\.o)(\..+)?\.ccache-input-text$")
 
@@ -218,7 +287,7 @@ jobs:
 
           first_inputs = preprocessor_inputs(WORKSPACE / "debug" / "build1")
           third_inputs = preprocessor_inputs(WORKSPACE / "debug" / "build3")
-          print("\nWhat ccache hashed in preprocessor mode, build #1 (4.4.3) against build #3 (4.4.4):")
+          print(f"\nWhat ccache hashed in preprocessor mode, build #1 ({OLD}) against build #3 ({NEW}):")
           print(f"  sections of the input texts: {', '.join(sorted(sections_seen))}; compared: all but DIRECT MODE")
           for key in sorted(set(first_inputs) | set(third_inputs)):
               before, after = first_inputs.get(key), third_inputs.get(key)
@@ -250,11 +319,14 @@ jobs:
           if second["hits"] == 0:
               fail("The control build missed too: ccache is not working here, so the test is void.")
           if fourth["hits"] == 0:
-              fail("The second control build missed too: 4.4.4 does not cache here, so the test is void.")
+              fail(f"The second control build missed too: Nuitka {NEW} does not cache here, so the test is void.")
           if third["hits"] == 0:
               fail(
-                  f"Every one of the {third['misses']} file(s) missed after the move from Nuitka 4.4.3 to 4.4.4. "
-                  f"The control build of 4.4.3 scored {second['hits']} hit(s)."
+                  f"Every one of the {third['misses']} file(s) missed after the move from Nuitka {OLD} to {NEW}. "
+                  f"The control build of {OLD} scored {second['hits']} hit(s)."
               )
-          print("The build on the new release still hit the cache.")
+          print(
+              f"The build on Nuitka {NEW} hit the cache for {third['hits']} of "
+              f"{third['hits'] + third['misses']} file(s)."
+          )
           PY
